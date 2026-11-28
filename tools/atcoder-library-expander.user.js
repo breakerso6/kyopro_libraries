@@ -1,10 +1,11 @@
 // ==UserScript==
 // @name         AtCoder Library Expander
 // @namespace    https://github.com/breakerso6/kyopro_libraries
-// @version      1.0.1
+// @version      1.1.0
 // @description  GitHub の C++ ライブラリを提出欄で再帰展開します。
 // @match        https://atcoder.jp/contests/*/submit*
 // @match        https://atcoder.jp/contests/*/tasks/*
+// @match        https://atcoder.jp/contests/*/custom_test*
 // @run-at       document-idle
 // @grant        unsafeWindow
 // @grant        GM_xmlhttpRequest
@@ -24,6 +25,26 @@
     };
     const CATEGORIES = /^(algorithm|data_structure|geometry|graph|math|string|tree|utility)\//;
     const INCLUDE = /^\s*#\s*include\s*([<"])([^>"\r\n]+)[>"]\s*(?:\/\/.*)?$/;
+
+    function includeTarget(name, delimiter, settings) {
+        const prefix = `${settings.repository}/`;
+        if (name.startsWith(prefix)) name = name.slice(prefix.length);
+        if (name.startsWith("atcoder/")) return settings.expandAcl ? { name, acl: true } : null;
+        const local = name.startsWith("libraries/") || CATEGORIES.test(name);
+        return delimiter === '"' || local ? { name, acl: false } : null;
+    }
+
+    function pendingIncludes(source, settings = {}) {
+        const config = { ...DEFAULTS, ...settings };
+        const pending = [];
+        directiveView(source.replace(/\r\n?/g, "\n")).forEach((line, i) => {
+            const match = line.match(INCLUDE);
+            if (match && includeTarget(match[2], match[1], config)) {
+                pending.push({ name: match[2], line: i + 1 });
+            }
+        });
+        return pending;
+    }
 
     function normalize(path) {
         const parts = [];
@@ -117,12 +138,11 @@
         }
 
         async resolve(name, delimiter, current) {
-            const acl = name.startsWith("atcoder/");
-            if (acl && !this.settings.expandAcl) return null;
-            const prefix = `${this.settings.repository}/`;
-            if (name.startsWith(prefix)) name = name.slice(prefix.length);
+            const target = includeTarget(name, delimiter, this.settings);
+            if (!target) return null;
+            ({ name } = target);
+            const { acl } = target;
             const local = name.startsWith("libraries/") || CATEGORIES.test(name);
-            if (!acl && delimiter === "<" && !local) return null;
             const repo = acl ? { owner: "atcoder", repository: "ac-library", ref: "master" } : this.settings;
             const paths = [];
             if (!acl && current && !local) paths.push(`${current.slice(0, current.lastIndexOf("/") + 1)}${name}`);
@@ -261,12 +281,14 @@
                 #github-library-expander input:not([type="checkbox"]) { box-sizing:border-box;width:100%;min-width:0;max-width:100%;height:30px;padding:4px 6px;border:1px solid #ccc;border-radius:3px; }
                 #github-library-expander .ghle-checkbox { grid-column:1/-1;flex-direction:row;align-items:center;gap:6px; }
                 #github-library-expander input[type="checkbox"] { position:static;float:none;width:auto;margin:0; }
+                #github-library-expander .ghle-warning { margin-top:8px;padding:7px 9px;border-left:3px solid #d99400;background:#fff4d5;color:#704b00;white-space:pre-wrap;overflow-wrap:anywhere; }
             </style>
             <div class="ghle-actions">
                 <button type="button" class="btn btn-default btn-sm" data-action="expand">ライブラリを展開</button>
                 <button type="button" class="btn btn-default btn-sm" data-action="restore" disabled>元に戻す</button>
                 <span role="status" aria-live="polite"></span>
             </div>
+            <div class="ghle-warning" data-role="pending" role="status" aria-live="polite" hidden></div>
             <details><summary>GitHub の取得設定</summary>
                 <div class="ghle-settings">
                     <label>Owner <input data-setting="owner"></label>
@@ -285,7 +307,32 @@
         const expandButton = panel.querySelector('[data-action="expand"]');
         const restoreButton = panel.querySelector('[data-action="restore"]');
         const status = panel.querySelector('[role="status"]');
+        const warning = panel.querySelector('[data-role="pending"]');
         let backup = null, expandedValue = null;
+        let previousSource = null, previousConfig = null;
+        const refreshPending = () => {
+            if (doc.hidden) return;
+            try {
+                const code = editorAccess(page, doc).read();
+                const config = {
+                    repository: panel.querySelector('[data-setting="repository"]').value.trim(),
+                    expandAcl: panel.querySelector('[data-setting="expandAcl"]').checked,
+                };
+                const key = JSON.stringify(config);
+                if (code === previousSource && key === previousConfig) return;
+                const pending = pendingIncludes(code, config);
+                warning.hidden = pending.length === 0;
+                warning.textContent = pending.length ? [
+                    `未展開のライブラリが ${pending.length} 件あります。「ライブラリを展開」を押してください。`,
+                    ...pending.slice(0, 3).map((item) => `${item.line}行目: ${item.name}`),
+                    ...(pending.length > 3 ? [`ほか ${pending.length - 3} 件`] : []),
+                ].join("\n") : "";
+                previousSource = code;
+                previousConfig = key;
+            } catch {
+                // The page may not have initialized the editor yet. Retry later.
+            }
+        };
         const message = (text, error = false) => {
             status.textContent = text;
             status.style.color = error ? "#b00" : "";
@@ -320,6 +367,7 @@
             finally {
                 expandButton.disabled = false;
                 restoreButton.disabled = backup === null;
+                refreshPending();
             }
         });
         restoreButton.addEventListener("click", () => {
@@ -330,13 +378,25 @@
                 backup = expandedValue = null;
                 restoreButton.disabled = true;
                 message("展開前のコードに戻しました。");
+                refreshPending();
             } catch (error) { message(error.message, true); }
         });
+        let pendingTimer;
+        const schedulePending = () => {
+            page.clearTimeout(pendingTimer);
+            pendingTimer = page.setTimeout(refreshPending, 150);
+        };
+        doc.addEventListener("input", schedulePending, true);
+        doc.addEventListener("change", schedulePending, true);
+        // Also cover Ace commands, restored drafts and changes by other scripts
+        // that do not dispatch DOM input events. Only rescan when code changes.
+        page.setInterval(refreshPending, 1000);
+        refreshPending();
         return true;
     }
 
     if (typeof module === "object" && module.exports) {
-        module.exports = { Expander, editorAccess, install, rawUrl };
+        module.exports = { Expander, editorAccess, install, rawUrl, pendingIncludes };
     } else {
         const page = typeof unsafeWindow === "undefined" ? window : unsafeWindow;
         const storage = {

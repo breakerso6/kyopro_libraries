@@ -12,9 +12,13 @@
 - 過去versionを参照する: `Persistent*`
 - 直線最小値: 傾き単調なら `ConvexHullTrick`、任意順なら `LiChaoTree`
 - 値域頻度・k番目: `WaveletMatrix`
+- 長方形の多次元配列を連続配置: `FlatVector`
+- 動的なビット列・64ビット単位の一括演算: `BitVector`、多次元では `FlatVector<bool, D>`
 
 | library | 主な関数 | 計算量 |
 | --- | --- | --- |
+| [FlatVector.hpp](FlatVector.md) | 多次元添字・行ビュー・連続配置、bool の一括演算 | 固定次元の要素アクセス $O(1)$、bool の一括演算 $O(\lceil N/64 \rceil)$ |
+| [BitVector.hpp](BitVector.md) | 動的ビット列・シフト・`count`・真ビット探索 | 要素アクセス $O(1)$、一括演算 $O(\lceil N/64 \rceil)$ |
 | [BinaryTrie.hpp](BinaryTrie.md) | multiset、XOR順序統計・全体XOR・mex、可換モノイド値域集約 | `xor_all`: $O(1)$、他 $O(BITS)$ |
 | [RollbackDSU.hpp](RollbackDSU.md) | `merge`, `undo`, `snapshot`, `rollback` | `merge`/`undo`: $O(\log N)$ |
 | [WeightedDSU.hpp](WeightedDSU.md) | `merge(a,b,w)`, `diff`, `same` | 償却 $O(alpha(N))$ |

@@ -2,7 +2,37 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
-const { Expander, editorAccess, install } = require("../tools/atcoder-library-expander.user.js");
+const { Expander, editorAccess, install, pendingIncludes } = require("../tools/atcoder-library-expander.user.js");
+
+test("pending includes list local headers and line numbers, ignoring standard headers, comments and raw strings", () => {
+    const source = [
+        '#include <bits/stdc++.h>',
+        '#include "libraries/data_structure/Compress.hpp"',
+        '// #include "comment.hpp"',
+        '/* #include "block.hpp" */',
+        'auto example = R"tag(',
+        '#include "raw.hpp"',
+        ')tag";',
+        '#include <tree/HLD.hpp>',
+        '#include "kyopro_libraries/libraries/math/Matrix.hpp"',
+        '#include "local.hpp"',
+    ].join("\r\n");
+    assert.deepEqual(pendingIncludes(source), [
+        { name: "libraries/data_structure/Compress.hpp", line: 2 },
+        { name: "tree/HLD.hpp", line: 8 },
+        { name: "kyopro_libraries/libraries/math/Matrix.hpp", line: 9 },
+        { name: "local.hpp", line: 10 },
+    ]);
+});
+
+test("pending detection follows ACL and custom repository settings", () => {
+    const source = '#include <atcoder/all>\n#include <my_lib/libraries/graph/Graph.hpp>';
+    assert.deepEqual(pendingIncludes(source), []);
+    assert.deepEqual(pendingIncludes(source, { repository: "my_lib", expandAcl: true }), [
+        { name: "atcoder/all", line: 1 },
+        { name: "my_lib/libraries/graph/Graph.hpp", line: 2 },
+    ]);
+});
 
 function fixture(files, settings = {}) {
     const calls = [];
@@ -130,8 +160,16 @@ test("plain-text mode, old CodeMirror and the AtCoder getSourceCode helper", () 
 });
 
 // Small DOM stand-in: exercise the actual installed click handlers, not copies.
-function uiFixture(request, { inColumn = false } = {}) {
-    const f = editorFixture({ visible: true });
+function uiFixture(request, { inColumn = false, rich = false, initial = '#include "libraries/math/A.hpp"' } = {}) {
+    const f = editorFixture({ visible: !rich });
+    f.plain.value = f.rich.value = initial;
+    const timers = new Map();
+    let timerId = 0, poll;
+    f.page.setTimeout = (callback) => { timers.set(++timerId, callback); return timerId; };
+    f.page.clearTimeout = (id) => timers.delete(id);
+    f.page.setInterval = (callback) => { poll = callback; };
+    const listeners = new Map();
+    f.doc.addEventListener = (type, callback) => listeners.set(type, callback);
     const controls = new Map();
     const control = (selector) => {
         if (!controls.has(selector)) controls.set(selector, {
@@ -153,12 +191,22 @@ function uiFixture(request, { inColumn = false } = {}) {
     f.page.confirm = () => false;
     const storage = { get: () => ({}), set() {} };
     assert.equal(install(f.page, f.doc, storage, request), true);
-    f.plain.value = '#include "libraries/math/A.hpp"';
     return {
         ...f,
         expand: control('[data-action="expand"]'),
         restore: control('[data-action="restore"]'),
         status: control('[role="status"]'),
+        warning: control('[data-role="pending"]'),
+        repository: control('[data-setting="repository"]'),
+        expandAcl: control('[data-setting="expandAcl"]'),
+        flushPending() {
+            const callbacks = [...timers.values()];
+            timers.clear();
+            callbacks.forEach((callback) => callback());
+        },
+        input: () => listeners.get("input")(),
+        change: () => listeners.get("change")(),
+        poll: () => poll(),
         placement, panel, anchor, parent, column,
     };
 }
@@ -168,9 +216,12 @@ test("UI expands and restores without submitting, and confirms before discarding
     assert.equal(f.placement.parent, f.parent);
     assert.equal(f.placement.before, f.anchor);
     const original = f.plain.value;
+    assert.equal(f.warning.hidden, false);
+    assert.match(f.warning.textContent, /1行目: libraries\/math\/A.hpp/);
     await f.expand.click();
     assert.ok(f.plain.value.includes("struct A {};"));
     assert.equal(f.restore.disabled, false);
+    assert.equal(f.warning.hidden, true);
     f.plain.value += "\n// edit";
     f.restore.click();
     assert.ok(f.plain.value.endsWith("// edit"));
@@ -178,6 +229,7 @@ test("UI expands and restores without submitting, and confirms before discarding
     f.restore.click();
     assert.equal(f.plain.value, original);
     assert.equal(f.restore.disabled, true);
+    assert.equal(f.warning.hidden, false);
 });
 
 test("UI leaves current code intact on fetch failure or concurrent edits", async () => {
@@ -189,6 +241,7 @@ test("UI leaves current code intact on fetch failure or concurrent edits", async
     assert.equal(failed.plain.value, original);
     assert.equal(failed.expand.disabled, false);
     assert.equal(failed.status.textContent, "offline");
+    assert.equal(failed.warning.hidden, false);
     let release;
     const concurrent = uiFixture(() => new Promise((resolve) => { release = resolve; }));
     const pending = concurrent.expand.click();
@@ -197,6 +250,58 @@ test("UI leaves current code intact on fetch failure or concurrent edits", async
     await pending;
     assert.equal(concurrent.plain.value, "new code");
     assert.match(concurrent.status.textContent, /取得中にコードが変更/);
+    assert.equal(concurrent.warning.hidden, true);
+});
+
+test("pending warning follows textarea edits and restored drafts without fetching", () => {
+    const f = uiFixture(() => { throw new Error("checking must not fetch"); }, { initial: "" });
+    assert.equal(f.warning.hidden, true);
+    f.plain.value = '#include "libraries/math/A.hpp"';
+    f.input();
+    f.flushPending();
+    assert.equal(f.warning.hidden, false);
+    f.plain.value = '#include <vector>\n// #include "libraries/math/A.hpp"';
+    f.change();
+    f.flushPending();
+    assert.equal(f.warning.hidden, true);
+    f.plain.value = '#include "restored.hpp"';
+    f.poll();
+    assert.equal(f.warning.hidden, false);
+});
+
+test("pending warning follows Ace changes and ACL/repository setting changes", () => {
+    const f = uiFixture(async () => "int a;", { rich: true, initial: "#include <atcoder/all>" });
+    assert.equal(f.warning.hidden, true);
+    f.expandAcl.checked = true;
+    f.change();
+    f.flushPending();
+    assert.equal(f.warning.hidden, false);
+    assert.match(f.warning.textContent, /atcoder\/all/);
+    f.rich.setValue('#include <custom/libraries/math/A.hpp>');
+    f.poll();
+    assert.equal(f.warning.hidden, true);
+    f.repository.value = "custom";
+    f.change();
+    f.flushPending();
+    assert.equal(f.warning.hidden, false);
+    f.rich.setValue("int main() {}");
+    f.poll();
+    assert.equal(f.warning.hidden, true);
+});
+
+test("pending warning limits long lists and waits while the page is hidden", () => {
+    const initial = Array.from({ length: 8 }, (_, i) => `#include "header${i}.hpp"`).join("\n");
+    const f = uiFixture(async () => "", { initial });
+    assert.match(f.warning.textContent, /8 件/);
+    assert.match(f.warning.textContent, /ほか 5 件/);
+    assert.ok(!f.warning.textContent.includes("header3.hpp"));
+    f.doc.hidden = true;
+    f.plain.value = "int main() {}";
+    f.poll();
+    assert.equal(f.warning.hidden, false);
+    f.doc.hidden = false;
+    f.poll();
+    assert.equal(f.warning.hidden, true);
 });
 
 test("real geometry dependencies expand from local files using GitHub URL mapping", async () => {

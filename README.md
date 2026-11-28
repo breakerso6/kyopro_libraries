@@ -15,7 +15,7 @@ ICPC・競技プログラミング用の C++17 ライブラリ集です。
 | category | contents | documentation |
 | --- | --- | --- |
 | `algorithm` | Mo's algorithm、SMAWK、Kitamasa、Z-algorithm、BeamSearch（固定幅・chokudai・key別） | [docs/algorithm](docs/algorithm/README.md) |
-| `data_structure` | DSU、区間積、Wavelet Matrix、永続・動的データ構造、CHT | [docs/data_structure](docs/data_structure/README.md) |
+| `data_structure` | DSU、区間積、Wavelet Matrix、永続・動的データ構造、CHT、多次元連続配列・動的ビット列 | [docs/data_structure](docs/data_structure/README.md) |
 | `geometry` | 整数・実数幾何、最近点対、KD-tree、長方形和集合 | [docs/geometry](docs/geometry/README.md) |
 | `graph` | 共通グラフ表現、BFS、SCC、LowLink、二重連結成分、Euler路、二部マッチング、最短路、MST | [docs/graph](docs/graph/README.md) |
 | `math` | 整数演算、modint組合せ、FPS、XOR線形基底、64-bit素因数分解、行列、Mobius、写像12相 | [docs/math](docs/math/README.md) |
@@ -29,6 +29,12 @@ ICPC・競技プログラミング用の C++17 ライブラリ集です。
 #include "libraries/geometry/GeometryInt.hpp"
 #include "libraries/tree/HLD.hpp"
 ```
+
+## 多次元配列・ビット列
+
+多次元 `vector` の添字を維持して連続配置する [FlatVector](docs/data_structure/FlatVector.md) と、動的ビット列の [BitVector](docs/data_structure/BitVector.md) も提供しています。
+`FlatVector<vector<int>> a(h, vector<int>(w, 0));` のように外側の型だけを変更できます。`bool` は多次元を含めてビット格納になり、行同士の OR・AND・XOR を64ビット単位で処理できます。
+変更例と互換性は各APIページ、実測値は [性能測定](docs/flat-vector-performance.md) を参照してください。
 
 ## Requirements
 
@@ -94,8 +100,9 @@ g++ -std=c++17 -O2 -Wall -Wextra combined.cpp -o main
 
 ## AtCoder Userscript
 
-[tools/atcoder-library-expander.user.js](tools/atcoder-library-expander.user.js) を Tampermonkey に登録すると、AtCoder の提出欄から GitHub 上のライブラリを取得・展開できます。
+[tools/atcoder-library-expander.user.js](tools/atcoder-library-expander.user.js) を Tampermonkey に登録すると、AtCoder の提出欄・コードテストページから GitHub 上のライブラリを取得・展開できます。
 内部の include も再帰展開し、「元に戻す」で展開前のコードに戻せます。取得先のリポジトリとブランチも設定できます。
+コード内に展開対象の include が残っている場合は、件数・ヘッダ名・行番号を表示します。
 インストール方法・使用例は [AtCoder ユーザースクリプト](docs/atcoder-userscript.md) を参照してください。
 
 ## Tests

@@ -7,7 +7,7 @@ C++17の競技プログラミング用ライブラリです。[ACL日本語ド�
 | 分野 | 内容 |
 | --- | --- |
 | [algorithm](algorithm/README.md) | Mo、SMAWK、Kitamasa、Z-algorithm、BeamSearch（固定幅・chokudai・key別） |
-| [data_structure](data_structure/README.md) | Union-Find、区間クエリ、永続化、Wavelet Matrix、CHT |
+| [data_structure](data_structure/README.md) | Union-Find、区間クエリ、永続化、Wavelet Matrix、CHT、多次元連続配列・動的ビット列 |
 | [geometry](geometry/README.md) | 整数・実数幾何、凸包、最近点対、KD-tree |
 | [graph](graph/README.md) | Graph、BFS、SCC、最短路、MST、LowLink、Euler路、二部マッチング |
 | [math](math/README.md) | 整数演算、modint組合せ、素因数分解、線形代数、Mobius、写像12相 |
@@ -65,6 +65,7 @@ ACL依存のライブラリでは、ACLの親ディレクトリも指定して�
 
 ## 性能測定
 
+- [多次元配列の連続配置・ビット演算](flat-vector-performance.md)
 - [最初の高速化](performance.md)
 - [Wavelet Matrix・Mo・素因数分解](wavelet-performance.md)
 - [SMAWK・Li Chao Tree・セグメント木・二部マッチング](more-performance.md)
