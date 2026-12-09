@@ -470,6 +470,37 @@ void test_heap_hash_replacement() {
     }
 }
 
+void test_buffered_fixed_selection() {
+    Problem problem;
+    constexpr int vertices = 1800;
+    problem.edges.resize(vertices + 1);
+    problem.finished.assign(vertices + 1, false);
+    problem.hashable.assign(vertices + 1, true);
+    problem.hash_values.resize(vertices + 1);
+    for (int v = 1; v <= vertices; ++v) {
+        problem.hashable[v] = v % 11 != 0;
+        problem.hash_values[v] = (uint64_t(v) << 32) | uint64_t(v);
+        // Fill and prune the buffer repeatedly, with ties at the cutoff.
+        problem.edges[0].push_back({v, -(v / 3), 0});
+        problem.edges[0].push_back({v, -(v / 3) - 1, 0});
+        for (int j = 0; j < 9; ++j)
+            problem.edges[v].push_back({1 + (v * 7 + j) % vertices, j % 3 - 1, 0});
+    }
+    TreeSearch<TreeState, Action, Info> search(TreeState(&problem), problem.initial());
+    for (bool dfs : {false, true}) {
+        for (size_t width : {127, 128, 401}) {
+            SearchConfig config;
+            config.max_depth = 4;
+            config.tree_dfs_order = dfs;
+            auto expected = search.run(FixedBeam{width}, config);
+            assert(expected.stats.duplicates > 0);
+            expected.stats.duplicates = 0;
+            config.count_duplicates = false;
+            equal_result(search.run(FixedBeam{width}, config), expected);
+        }
+    }
+}
+
 void test_dfs_order_and_clock_interval() {
     Problem p;
     p.edges.resize(127); p.finished.assign(127,false); p.hashable.assign(127,false);
@@ -693,6 +724,7 @@ int main() {
     test_rejected_state_cost();
     test_first_solution();
     test_heap_hash_replacement();
+    test_buffered_fixed_selection();
     test_dfs_order_and_clock_interval();
     test_minimal_tree_movement();
     test_changing_keys();
