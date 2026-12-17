@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <map>
@@ -44,15 +45,29 @@ struct SearchConfig {
     bool tree_dfs_order = false; // Fixed-depth TreeSearch only; changes expansion/tie/random order.
     // When false, deduplication still applies and SearchStats::duplicates is zero.
     bool count_duplicates = true;
+    // Optional features. Keep the original aggregate members in their original order.
+    bool use_final_cost = false; // Compare solutions using Info::final_cost (smaller wins).
+    bool collect_depth_stats = false;
+    std::function<std::size_t(int)> width_at_depth = {}; // FixedBeam, destination depth.
+    bool adaptive_width = false; // Unit-turn FixedBeam, bounded by the configured width.
+    bool tree_euler_tour = false; // Unit-turn TreeSearch, generation order.
 };
 
 enum class SearchStopReason { depth_limit, frontier_empty, time_limit, expansion_limit, solution_found };
+
+struct SearchDepthStats {
+    std::uint64_t expanded = 0, generated = 0, duplicates = 0;
+    std::uint64_t selected = 0; // Taken for expansion, including interrupted batches.
+    std::size_t width = 0; // Effective FixedBeam limit, zero for other policies.
+    double elapsed_sec = 0;
+};
 
 struct SearchStats {
     std::uint64_t expanded = 0;
     std::uint64_t generated = 0;
     std::uint64_t duplicates = 0;
     double elapsed_sec = 0;
+    std::map<int, SearchDepthStats> by_depth = {}; // Sparse even for jumps to INT_MAX.
 };
 
 template<class Action, class Cost>
@@ -258,6 +273,11 @@ template<class Info, class = void> struct HasTurns : std::false_type {};
 template<class Info>
 struct HasTurns<Info, std::void_t<decltype(std::declval<const Info&>().turns)>> : std::true_type {};
 
+template<class Info, class = void> struct HasFinalCost : std::false_type {};
+template<class Info>
+struct HasFinalCost<Info, std::void_t<decltype(std::declval<const Info&>().final_cost)>>
+    : std::is_convertible<decltype((std::declval<const Info&>().final_cost)), decltype(Info::cost)> {};
+
 template<class State, class Action, class Info, bool Tree>
 struct Candidate {
     using Information = Info;
@@ -267,7 +287,6 @@ struct Candidate {
     typename TraceArena<Action>::Handle trace;
     Payload state;
     std::uint64_t serial;
-    bool global = false;
     template<class I, class P>
     Candidate(I&& value, typename TraceArena<Action>::Handle history,
               P&& payload, std::uint64_t order)
@@ -351,6 +370,34 @@ template<class T> struct IndexAllocator {
 template<class K, class V, class Hash = std::hash<K>>
 using IndexMap = std::unordered_map<K,V,Hash,std::equal_to<K>,IndexAllocator<std::pair<const K,V>>>;
 
+// A zero counter rules out a duplicate without probing a larger hash table.
+// Collisions (including across keys) can only cause extra probes. Saturated
+// counters stay nonzero until the next generation or rebuild.
+class HashCounts {
+    std::vector<unsigned char> counts_;
+    static constexpr auto saturated = std::numeric_limits<unsigned char>::max();
+    std::size_t slot(std::uint64_t hash) const {
+        assert(!counts_.empty());
+        return (hash ^ (hash >> 32)) & (counts_.size() - 1);
+    }
+public:
+    std::size_t size() const { return counts_.size(); }
+    void reset(std::size_t size) {
+        assert(size && (size & (size - 1)) == 0);
+        counts_.assign(size, 0);
+    }
+    void clear() { std::fill(counts_.begin(), counts_.end(), 0); }
+    bool may_contain(std::uint64_t hash) const { return counts_[slot(hash)] != 0; }
+    void add(std::uint64_t hash) {
+        auto& count = counts_[slot(hash)];
+        if (count != saturated) ++count;
+    }
+    void remove(std::uint64_t hash) {
+        auto& count = counts_[slot(hash)];
+        if (count != saturated) --count;
+    }
+};
+
 // All retained nodes have a cost-ordered index. Mixed selection additionally
 // partitions them into global winners and per-key extras, updated in O(log N).
 template<class Node, class Policy, bool Keyed>
@@ -369,82 +416,89 @@ private:
         }
     };
     using Set = std::set<Node*, Less, IndexAllocator<Node*>>;
+    // Set iterators survive other insertions and erasures. Store them in
+    // secondary indices so evictions and batch extraction need no second search.
+    using Iterator = typename Set::iterator;
+    struct ExtraLess {
+        bool operator()(Iterator a, Iterator b) const { return Less{}(*a, *b); }
+    };
+    using Extras = std::set<Iterator, ExtraLess, IndexAllocator<Iterator>>;
     Policy policy_;
     bool deduplicate_;
     NodePool<Node>* pool_;
     IndexPool* indices_;
-    Set ordered_, globals_;
-    std::vector<Node*> selected_;
+    Set ordered_;
+    // The global winners are a prefix of ordered_. Its last element is
+    // needed only while the global quota is full.
+    Iterator last_global_;
+    std::vector<Iterator> selected_;
     IndexMap<Key, std::size_t> counts_;
-    IndexMap<Key, Set> extras_;
-    IndexMap<typename Traits::Id, Node*, typename Traits::Hash> hashes_;
+    IndexMap<Key, Extras> extras_;
+    IndexMap<typename Traits::Id, Iterator, typename Traits::Hash> hashes_;
 
-    void remove_extra(Node* node) {
+    // Limit the extra filter storage to queues with per-key limits.
+    std::conditional_t<uses_key<Policy>, HashCounts, std::monostate> hash_counts_;
+    bool may_contain(std::uint64_t hash) const {
+        if constexpr (uses_key<Policy>) return !hashes_.empty() && hash_counts_.may_contain(hash);
+        else return true;
+    }
+    void index_hash(Iterator position) {
+        const auto& info = (*position)->info;
+        hashes_.emplace(Traits::id(info), position);
         if constexpr (uses_key<Policy>) {
-            auto it = extras_.find(node->info.key);
-            it->second.erase(node);
-            if (it->second.empty()) extras_.erase(it);
+            if (hashes_.size() > hash_counts_.size() / 8) {
+                hash_counts_.reset(std::max(std::size_t(64), hash_counts_.size() * 2));
+                for (const auto& entry : hashes_) hash_counts_.add(entry.first.hash);
+            } else hash_counts_.add(*info.hash);
         }
     }
-    void add_extra(Node* node) {
-        if constexpr (uses_key<Policy>) {
-            auto& bucket = extras_.try_emplace(node->info.key, Less{},
-                IndexAllocator<Node*>{*indices_}).first->second;
-            bucket.insert(node);
-            if (bucket.size() > policy_.per_key_width) {
-                Node* worst = *bucket.rbegin();
-                erase(worst);
-            }
-        }
+    void remove_extra(Iterator position) {
+        auto it = extras_.find((*position)->info.key);
+        it->second.erase(position);
+        if (it->second.empty()) extras_.erase(it);
+    }
+    void add_extra(Iterator position) {
+        auto& bucket = extras_.try_emplace((*position)->info.key, ExtraLess{},
+            IndexAllocator<Iterator>{*indices_}).first->second;
+        bucket.insert(position);
+        if (bucket.size() > policy_.per_key_width) detach(*bucket.rbegin());
     }
 public:
     Frontier(Policy policy, bool deduplicate, NodePool<Node>& pool, IndexPool& indices)
         : policy_(policy), deduplicate_(deduplicate), pool_(&pool), indices_(&indices),
-          ordered_(Less{},IndexAllocator<Node*>{indices}), globals_(Less{},IndexAllocator<Node*>{indices}),
+          ordered_(Less{},IndexAllocator<Node*>{indices}),
           counts_(IndexAllocator<typename decltype(counts_)::value_type>{indices}),
           extras_(IndexAllocator<typename decltype(extras_)::value_type>{indices}),
           hashes_(IndexAllocator<typename decltype(hashes_)::value_type>{indices}) { validate(policy); }
     Frontier(const Frontier&) = delete;
     Frontier& operator=(const Frontier&) = delete;
-    Frontier(Frontier&&) = default;
-    Frontier& operator=(Frontier&& other) {
-        clear();
-        policy_ = std::move(other.policy_); deduplicate_ = other.deduplicate_; pool_ = other.pool_; indices_ = other.indices_;
-        ordered_ = std::move(other.ordered_); globals_ = std::move(other.globals_);
-        extras_ = std::move(other.extras_); hashes_ = std::move(other.hashes_);
-        selected_ = std::move(other.selected_);
-        counts_ = std::move(other.counts_);
-        return *this;
-    }
-    ~Frontier() { clear(); }
-    void clear() {
+    ~Frontier() {
         for (Node* node : ordered_) PoolDelete<Node>{pool_}(node);
-        ordered_.clear(); globals_.clear(); extras_.clear(); hashes_.clear(); counts_.clear();
     }
     bool empty() const { return ordered_.empty(); }
 
     // Called before allocating a candidate/history. All incoming candidates are
     // newer than retained candidates, so equal-cost ties can be rejected here.
     bool prepare(const Info& info, SearchStats* stats) {
-        if (deduplicate_ && info.hash) {
+        if (deduplicate_ && info.hash && may_contain(*info.hash)) {
             auto it = hashes_.find(Traits::id(info));
             if (it != hashes_.end()) {
                 if (stats) ++stats->duplicates;
-                Node* old = it->second;
-                if (!(info.cost < old->info.cost)) return false;
-                erase(old);
+                if (!(info.cost < (*it->second)->info.cost)) return false;
+                detach(it->second);
+                return true;
             }
         }
         if constexpr (std::is_same_v<Policy, FixedBeam>) {
             return ordered_.size() < policy_.width || info.cost < (*ordered_.rbegin())->info.cost;
         } else if constexpr (uses_key<Policy>) {
             if constexpr (std::is_same_v<Policy, GlobalPlusKeyedBeam>) {
-                if (globals_.size() < policy_.global_width || info.cost < (*globals_.rbegin())->info.cost)
+                if (ordered_.size() < policy_.global_width || info.cost < (*last_global_)->info.cost)
                     return true;
             }
             auto it = extras_.find(info.key);
             return it == extras_.end() || it->second.size() < policy_.per_key_width ||
-                   info.cost < (*it->second.rbegin())->info.cost;
+                   info.cost < (**it->second.rbegin())->info.cost;
         } else {
             return true;
         }
@@ -456,57 +510,48 @@ public:
 
     void insert_prepared(Ptr owned) {
         Node* node = owned.get();
-        ordered_.insert(node);
+        auto position = ordered_.insert(node).first;
         owned.release(); // ordered_ owns each node; other indices only borrow it.
-        if (deduplicate_ && node->info.hash) hashes_.emplace(Traits::id(node->info), node);
+        if (deduplicate_ && node->info.hash) index_hash(position);
         if constexpr (std::is_same_v<Policy, FixedBeam>) {
-            if (ordered_.size() > policy_.width) {
-                Node* worst = *ordered_.rbegin();
-                erase(worst);
-            }
+            if (ordered_.size() > policy_.width) detach(std::prev(ordered_.end()));
         } else if constexpr (std::is_same_v<Policy, KeyedBeam>) {
-            add_extra(node);
+            add_extra(position);
         } else if constexpr (std::is_same_v<Policy, GlobalPlusKeyedBeam>) {
-            if (globals_.size() < policy_.global_width || Less{}(node, *globals_.rbegin())) {
-                node->global = true;
-                globals_.insert(node);
-                if (globals_.size() > policy_.global_width) {
-                    Node* displaced = *globals_.rbegin();
-                    globals_.erase(displaced);
-                    displaced->global = false;
-                    add_extra(displaced);
+            if (ordered_.size() == policy_.global_width) {
+                last_global_ = std::prev(ordered_.end());
+            } else if (ordered_.size() > policy_.global_width) {
+                if (Less{}(node, *last_global_)) {
+                    position = last_global_;
+                    --last_global_;
                 }
-            } else {
-                add_extra(node);
+                add_extra(position);
             }
         } else {
             static_assert(std::is_same_v<Policy, Unbounded>, "Unsupported frontier policy");
         }
     }
 
-    Ptr detach(Node* node) {
-        Ptr owned(node, PoolDelete<Node>{pool_});
-        ordered_.erase(node);
+    Ptr detach(Iterator position) {
+        Node* node = *position;
         if constexpr (std::is_same_v<Policy, GlobalPlusKeyedBeam>) {
-            if (node->global) globals_.erase(node);
-            else remove_extra(node);
-        } else if constexpr (std::is_same_v<Policy, KeyedBeam>) {
-            remove_extra(node);
-        }
-        if (deduplicate_ && node->info.hash) hashes_.erase(Traits::id(node->info));
-        if constexpr (std::is_same_v<Policy, GlobalPlusKeyedBeam>) {
-            if (globals_.size() < policy_.global_width && ordered_.size() > globals_.size()) {
-                auto it = globals_.empty() ? ordered_.begin() : ordered_.upper_bound(*globals_.rbegin());
-                Node* promoted = *it;
-                remove_extra(promoted);
-                promoted->global = true;
-                globals_.insert(promoted);
+            if (ordered_.size() > policy_.global_width) {
+                if (Less{}(*last_global_, node)) remove_extra(position);
+                else {
+                    ++last_global_; // Promote the best extra.
+                    remove_extra(last_global_);
+                }
             }
+        } else if constexpr (std::is_same_v<Policy, KeyedBeam>) {
+            remove_extra(position);
         }
-        return owned;
+        if (deduplicate_ && node->info.hash) {
+            if constexpr (uses_key<Policy>) hash_counts_.remove(*node->info.hash);
+            hashes_.erase(Traits::id(node->info));
+        }
+        ordered_.erase(position);
+        return Ptr(node, PoolDelete<Node>{pool_});
     }
-
-    void erase(Node* node) { auto owned = detach(node); }
 
     // A finished generation will never receive another insertion. Clear its
     // indexes directly instead of rebalancing global/key quotas for every pop.
@@ -514,7 +559,8 @@ public:
         result.clear();
         result.reserve(ordered_.size());
         for (Node* node : ordered_) result.emplace_back(node, PoolDelete<Node>{pool_});
-        ordered_.clear(); globals_.clear(); extras_.clear(); hashes_.clear();
+        extras_.clear(); hashes_.clear(); ordered_.clear();
+        if constexpr (uses_key<Policy>) hash_counts_.clear();
         if (by_serial) std::sort(result.begin(), result.end(), [](const Ptr& a, const Ptr& b) {
             return a->serial < b->serial;
         });
@@ -526,32 +572,31 @@ public:
         result.clear();
         selected_.clear();
         if constexpr (std::is_same_v<Selection, FixedBeam>) {
-            selected_.reserve(std::min(selection.width, ordered_.size()));
-            auto it = ordered_.begin();
-            while (it != ordered_.end() && selected_.size() < selection.width)
-                selected_.push_back(*it++);
+            const auto count = std::min(selection.width, ordered_.size());
+            result.reserve(count);
+            while (result.size() < count) result.push_back(detach(ordered_.begin()));
         } else {
             static_assert(uses_key<Selection>, "Unsupported expansion policy");
             [[maybe_unused]] std::size_t global_count = 0;
             if (counts_.size() > 2*ordered_.size()+64) counts_.clear();
             else for (auto& entry : counts_) entry.second = 0;
-            for (const auto& node : ordered_) {
+            for (auto it = ordered_.begin(); it != ordered_.end(); ++it) {
                 if constexpr (std::is_same_v<Selection, GlobalPlusKeyedBeam>) {
                     if (global_count < selection.global_width) {
                         ++global_count;
-                        selected_.push_back(node);
+                        selected_.push_back(it);
                         continue;
                     }
                 }
-                auto& count = counts_[node->info.key];
+                auto& count = counts_[(*it)->info.key];
                 if (count < selection.per_key_width) {
                     ++count;
-                    selected_.push_back(node);
+                    selected_.push_back(it);
                 }
             }
+            result.reserve(selected_.size());
+            for (auto it : selected_) result.push_back(detach(it));
         }
-        result.reserve(selected_.size());
-        for (Node* node : selected_) result.push_back(detach(node));
     }
 };
 
@@ -582,9 +627,7 @@ private:
     std::vector<std::size_t> order_;
     // Probe short fingerprints first. Misses need not load the larger buckets.
     std::vector<unsigned char> tags_;
-    // A zero count proves absence without mixing the full hash. Saturation
-    // only causes extra probes and is reset at the next generation or rebuild.
-    std::vector<unsigned char> hash_counts_;
+    HashCounts hash_counts_;
     std::vector<Bucket> table_;
     std::size_t hashes_ = 0;
     std::size_t replace_ = none;
@@ -594,7 +637,7 @@ private:
     std::conditional_t<Buffered, Probe, std::monostate> probe_;
 
     static bool better(const Entry& a, const Entry& b) {
-        if constexpr (Buffered && std::is_arithmetic_v<Cost>) {
+        if constexpr (std::is_arithmetic_v<Cost>) {
             return a.cost == b.cost ? a.serial < b.serial : a.cost < b.cost;
         } else {
             if (a.cost < b.cost) return true;
@@ -617,18 +660,12 @@ private:
     static unsigned char fingerprint(std::uint64_t mixed) {
         return static_cast<unsigned char>((mixed >> 57) + 1);
     }
-    std::size_t count_slot(std::uint64_t hash) const {
-        return (hash ^ (hash >> 32)) & (hash_counts_.size() - 1);
-    }
     void write_bucket(std::uint64_t hash, std::size_t index, std::uint64_t mixed, std::size_t slot) {
         table_[slot] = Bucket{hash, index};
         tags_[slot] = fingerprint(mixed);
         heap_[index].bucket = slot;
         ++hashes_;
-        if constexpr (!Buffered) {
-            auto& count = hash_counts_[count_slot(hash)];
-            if (count != std::numeric_limits<unsigned char>::max()) ++count;
-        }
+        if constexpr (!Buffered) hash_counts_.add(hash);
     }
     void bind_bucket(std::uint64_t hash, std::size_t index) {
         auto mixed = mix(hash);
@@ -637,22 +674,21 @@ private:
     void update(std::size_t index) {
         if (heap_[index].bucket != none) table_[heap_[index].bucket].index = index;
     }
-    void up(std::size_t index) {
-        Entry value = std::move(heap_[index]);
-        while (index > 0) {
-            auto parent = (index - 1) / 2;
-            if (!better(heap_[parent], value)) break;
-            heap_[index] = std::move(heap_[parent]);
-            update(index); index = parent;
-        }
-        heap_[index] = std::move(value); update(index);
-    }
+    // A four-way heap shortens the chain of moves and hash-index updates.
     void down(std::size_t index) {
         Entry value = std::move(heap_[index]);
         for (;;) {
-            auto child = index * 2 + 1;
+            auto child = index * 4 + 1;
             if (child >= heap_.size()) break;
-            if (child + 1 < heap_.size() && better(heap_[child], heap_[child+1])) ++child;
+            if (child + 3 < heap_.size()) {
+                auto right = child + 2;
+                child += better(heap_[child], heap_[child+1]);
+                right += better(heap_[right], heap_[right+1]);
+                if (better(heap_[child], heap_[right])) child = right;
+            } else {
+                for (auto i = child + 1; i < heap_.size(); ++i)
+                    if (better(heap_[child], heap_[i])) child = i;
+            }
             if (!better(value, heap_[child])) break;
             heap_[index] = std::move(heap_[child]);
             update(index); index = child;
@@ -662,8 +698,7 @@ private:
     void erase_bucket(std::size_t hole) {
         if (hole == none) return;
         std::size_t mask = table_.size() - 1;
-        auto& count = hash_counts_[count_slot(table_[hole].hash)];
-        if (count != std::numeric_limits<unsigned char>::max()) --count;
+        hash_counts_.remove(table_[hole].hash);
         tags_[hole] = 0;
         --hashes_;
         for (std::size_t next = (hole + 1) & mask; tags_[next]; next = (next + 1) & mask) {
@@ -680,11 +715,7 @@ private:
     void rebuild(std::size_t capacity) {
         table_.resize(capacity);
         tags_.assign(capacity, 0);
-        if constexpr (!Buffered) {
-            const auto filter_capacity =
-                capacity <= hash_counts_.max_size() / 4 ? capacity * 4 : capacity;
-            hash_counts_.assign(filter_capacity, 0);
-        }
+        if constexpr (!Buffered) hash_counts_.reset(capacity * 4);
         hashes_ = 0;
         for (std::size_t i = 0; i < heap_.size(); ++i) {
             heap_[i].bucket = none;
@@ -745,6 +776,21 @@ public:
     }
     bool empty() const { return heap_.empty(); }
     std::size_t size() const { return heap_.size(); }
+    std::size_t width() const { return width_; }
+    void set_width(std::size_t width) {
+        assert(empty() && width);
+        width_ = width;
+    }
+    // The time estimate is available after expanding the whole generation.
+    // Trim by cost before any optional DFS reordering. Only drain may follow.
+    void trim_for_drain(std::size_t limit) {
+        assert(limit && limit <= width_);
+        if (limit < width_ && limit < heap_.size()) {
+            auto end = heap_.begin() + limit;
+            std::nth_element(heap_.begin(), end, heap_.end(), better);
+            heap_.erase(end, heap_.end());
+        }
+    }
     bool prepare(const Info& info, SearchStats* stats) {
         if constexpr (Buffered) {
             assert(!stats);
@@ -761,7 +807,7 @@ public:
                 if (table_.empty()) {
                     for (std::size_t i = 0; i < heap_.size(); ++i)
                         if (heap_[i].node->info.hash == info.hash) { index = i; break; }
-                } else if (can_displace || hash_counts_[count_slot(*info.hash)]) {
+                } else if (hash_counts_.may_contain(*info.hash)) {
                     auto slot = find(*info.hash, mix(*info.hash));
                     if (tags_[slot]) index = table_[slot].index;
                 }
@@ -797,7 +843,9 @@ public:
             entry.cost = cost;
             entry.serial = serial;
             if (!keep_bucket_) bind(index);
-            if constexpr (!Buffered) down(index); // Improving a max-heap entry only moves it down.
+            if constexpr (!Buffered) {
+                if (heap_.size() == width_ && index * 4 + 1 < width_) down(index);
+            }
             return;
         }
         heap_.push_back(Entry{std::move(node), cost, serial, none});
@@ -806,7 +854,11 @@ public:
             const auto size = heap_.size();
             if (size == width_ || (size > width_ && size - width_ >= width_))
                 reduce();
-        } else up(heap_.size()-1);
+        } else if (heap_.size() == width_) {
+            // The cutoff is queried only once full. Heapify once, after any
+            // early duplicate replacements, instead of sifting each push.
+            for (auto i = (width_ + 2) / 4; i > 0; --i) down(i-1);
+        }
     }
     void drain(std::vector<Ptr>& result, bool by_serial = false) {
         if constexpr (Buffered) {
@@ -852,7 +904,7 @@ private:
         heap_.clear();
         std::fill(tags_.begin(), tags_.end(), 0);
         if constexpr (Buffered) cutoff_.reset();
-        else std::fill(hash_counts_.begin(), hash_counts_.end(), 0);
+        else hash_counts_.clear();
         hashes_ = 0;
     }
     // Most generations retain a dense interval of emission numbers. Gather
@@ -931,6 +983,59 @@ public:
     }
 };
 
+// A DFS tour with the common prefix and the final return to the root omitted.
+// Between two leaves at equal depth, half the edges undo and half apply.
+// The current batch holds all referenced traces alive until the next tour is built.
+template<class Action>
+class EulerTour {
+    using Arena = TraceArena<Action>;
+    using Id = typename Arena::Id;
+    std::vector<Id> edges_, scratch_;
+    std::vector<std::size_t> offsets_, next_offsets_;
+public:
+    template<class Batch>
+    void advance(const Arena& arena, const Batch& parents, const Batch& children) {
+        scratch_.clear();
+        next_offsets_.clear();
+        std::size_t parent = 0;
+        for (std::size_t i = 0; i < children.size(); ++i) {
+            const auto leaf = children[i]->trace.id();
+            const auto from = parent;
+            // Serial order groups surviving siblings in their parents' DFS order.
+            while (parents[parent]->trace.id() != arena.parent(leaf)) {
+                ++parent;
+                assert(parent < parents.size());
+            }
+            if (i) {
+                scratch_.push_back(children[i-1]->trace.id());
+                if (parent == from + 1) {
+                    // Adjacent surviving parents can reuse the entire walk.
+                    scratch_.insert(scratch_.end(), edges_.begin() + offsets_[from],
+                                    edges_.begin() + offsets_[parent]);
+                } else if (from != parent) {
+                    // Cancel each descent immediately retraced through a pruned
+                    // subtree. Only paths joining surviving parents remain.
+                    for (auto j = offsets_[from]; j < offsets_[parent]; ++j) {
+                        if (scratch_.back() == edges_[j]) scratch_.pop_back();
+                        else scratch_.push_back(edges_[j]);
+                    }
+                }
+                scratch_.push_back(leaf);
+            }
+            next_offsets_.push_back(scratch_.size());
+        }
+        edges_.swap(scratch_);
+        offsets_.swap(next_offsets_);
+    }
+    template<class State>
+    void traverse(const Arena& arena, State& state, std::size_t i) const {
+        auto j = offsets_[i-1], end = offsets_[i];
+        const auto mid = j + (end - j) / 2;
+        for (; j < mid; ++j) state.undo(arena.action(edges_[j]));
+        for (; j < end; ++j) state.apply(arena.action(edges_[j]));
+    }
+};
+
 template<class State, class Action, class Info, bool Tree, bool Keyed>
 class Run {
     using Cost = std::decay_t<decltype(std::declval<Info>().cost)>;
@@ -963,8 +1068,57 @@ class Run {
     // cannot produce a strictly shorter solution.
     int expand_before_;
     std::uint32_t clock_countdown_ = 1;
+    SearchDepthStats* layer_ = nullptr;
+    std::uint64_t expanded_before_ = 0, generated_before_ = 0, duplicates_before_ = 0;
+    Clock::time_point layer_start_;
+    double seconds_per_node_ = 0;
 
     double elapsed() const { return std::chrono::duration<double>(Clock::now() - start_).count(); }
+    void begin_layer(int depth, std::size_t selected, std::size_t width = 0) {
+        if (!config_.collect_depth_stats) return;
+        layer_ = &result_.stats.by_depth[depth];
+        layer_->selected += selected;
+        layer_->width = width;
+        expanded_before_ = result_.stats.expanded;
+        generated_before_ = result_.stats.generated;
+        duplicates_before_ = result_.stats.duplicates;
+        layer_start_ = Clock::now();
+    }
+    void end_layer() {
+        if (!layer_) return;
+        layer_->expanded += result_.stats.expanded - expanded_before_;
+        layer_->generated += result_.stats.generated - generated_before_;
+        layer_->duplicates += result_.stats.duplicates - duplicates_before_;
+        layer_->elapsed_sec += std::chrono::duration<double>(Clock::now() - layer_start_).count();
+        layer_ = nullptr;
+    }
+    std::size_t width_at(int depth, FixedBeam policy) const {
+        if (!depth) return 1;
+        const auto width = config_.width_at_depth ? config_.width_at_depth(depth) : policy.width;
+        if (!width) throw std::invalid_argument("width_at_depth must return a positive width");
+        return width;
+    }
+    std::size_t adaptive_limit(std::size_t cap, int remaining, std::size_t expanded,
+                               double& last_sample) {
+        // Reserve an equal share of the remaining budget for each future layer.
+        // Even an underfunded search can still improve its partial result.
+        if (config_.max_expansions) {
+            const auto left = *config_.max_expansions - result_.stats.expanded;
+            cap = std::min<std::uint64_t>(cap, left / remaining);
+        }
+        if (config_.time_limit_sec) {
+            const double now = elapsed();
+            const double sample = (now - last_sample) / expanded;
+            last_sample = now;
+            seconds_per_node_ = seconds_per_node_ > 0 ? (seconds_per_node_ + sample) * 0.5 : sample;
+            if (seconds_per_node_ > 0) {
+                const double left = std::max(0.0, *config_.time_limit_sec - now);
+                const double estimate = 0.95 * left / remaining / seconds_per_node_;
+                if (estimate < cap) cap = static_cast<std::size_t>(estimate);
+            }
+        }
+        return std::max(std::size_t(1), cap);
+    }
     bool timed_out() {
         if (stopped_) return true;
         if (config_.time_limit_sec && --clock_countdown_ == 0) {
@@ -988,12 +1142,26 @@ class Run {
         if constexpr (std::is_floating_point_v<Cost>) assert(std::isfinite(info.cost));
         (void)info;
     }
+    Cost result_cost(const Info& info, bool terminal) const {
+        if constexpr (HasFinalCost<Info>::value) {
+            if (terminal && config_.use_final_cost) {
+                Cost cost = info.final_cost;
+                if constexpr (std::is_floating_point_v<Cost>) assert(std::isfinite(cost));
+                return cost;
+            }
+        }
+        return info.cost;
+    }
     bool improves(const Info& info, int depth, bool terminal) const {
         const auto& slot = terminal ? best_ : partial_;
         if (terminal && slot && config_.stop_on_first_solution && depth != slot->depth)
             return depth < slot->depth;
-        return !slot || (!terminal && depth > slot->depth) ||
-               ((terminal || depth == slot->depth) && info.cost < slot->cost);
+        if (!slot) return true;
+        if (!terminal && depth != slot->depth) return depth > slot->depth;
+        if constexpr (HasFinalCost<Info>::value) {
+            if (terminal && config_.use_final_cost) return result_cost(info, true) < slot->cost;
+        }
+        return info.cost < slot->cost;
     }
     bool consider(const Info& info, const Handle& trace) {
         validate_cost(info);
@@ -1001,7 +1169,7 @@ class Run {
         bool terminal = info.finished || (!config_.stop_on_first_solution && depth == config_.max_depth);
         if (improves(info, depth, terminal)) {
             auto& slot = terminal ? best_ : partial_;
-            slot = Saved{info.cost, depth, trace};
+            slot = Saved{result_cost(info, terminal), depth, trace};
         }
         return terminal || depth == config_.max_depth;
     }
@@ -1065,7 +1233,7 @@ class Run {
         auto trace = arena_.child(parent, action);
         if (save) {
             auto& slot = terminal ? best_ : partial_;
-            slot = Saved{info.cost, depth, trace};
+            slot = Saved{result_cost(info, terminal), depth, trace};
             if (terminal && config_.stop_on_first_solution) {
                 expand_before_ = depth - 1;
                 if (earliest_pending >= expand_before_) {
@@ -1078,6 +1246,9 @@ class Run {
             std::move(trace), std::forward<Payload>(state), serial_++));
     }
     template<bool Interruptible, class QueueAt>
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#endif
     void expand_node(const Ptr& node, int turn, int earliest_pending, QueueAt&& queue_at) {
         const Handle& parent = Tree ? cursor_ : node->trace;
         const int remaining = config_.max_depth - turn;
@@ -1158,7 +1329,15 @@ class Run {
     Result turn_layers(Policy limit, Take take) {
         std::map<int, Queue> layers;
         auto queue_at = [&](int turn) -> Queue& {
-            return layers.try_emplace(turn, limit, config_.deduplicate,
+            auto policy = limit;
+            if constexpr (!Repeated && std::is_same_v<Policy, FixedBeam>) {
+                if (config_.width_at_depth) {
+                    auto it = layers.find(turn);
+                    if (it != layers.end()) return it->second;
+                    policy.width = width_at(turn, limit);
+                }
+            }
+            return layers.try_emplace(turn, policy, config_.deduplicate,
                                       candidate_pool_, index_pool_).first->second;
         };
         queue_at(0).insert(root_node(), duplicate_stats_);
@@ -1171,6 +1350,10 @@ class Run {
                 reached_last_layer |= turn == config_.max_depth - 1;
                 if (!budget()) return finish(SearchStopReason::frontier_empty);
                 take(it->second, batch);
+                std::size_t width = 0;
+                if constexpr (!Repeated && std::is_same_v<Policy, FixedBeam>)
+                    width = turn ? it->second.width() : 1;
+                begin_layer(turn, batch.size(), width);
                 for (auto& node : batch) {
                     if (turn >= expand_before_) break;
                     if (!budget()) return finish(SearchStopReason::frontier_empty);
@@ -1178,6 +1361,7 @@ class Run {
                     node.reset();
                     if (stopped_) return finish(SearchStopReason::frontier_empty);
                 }
+                end_layer();
                 // Insertions during expansion are strictly after the current iterator.
                 if (it->second.empty()) it = layers.erase(it);
                 else ++it;
@@ -1187,6 +1371,7 @@ class Run {
                       ? SearchStopReason::depth_limit : SearchStopReason::frontier_empty);
     }
     Result finish(SearchStopReason reason) {
+        end_layer();
         if (!stopped_)
             result_.stop_reason = config_.stop_on_first_solution && best_
                 ? SearchStopReason::solution_found : reason;
@@ -1203,11 +1388,20 @@ public:
         assert(config.time_check_interval > 0);
         assert(!config.time_limit_sec ||
                (std::isfinite(*config.time_limit_sec) && *config.time_limit_sec >= 0));
+        if (config.use_final_cost && !HasFinalCost<Info>::value)
+            throw std::invalid_argument("use_final_cost requires Info::final_cost convertible to Cost");
+        if (config.tree_euler_tour && (!Tree || HasTurns<Info>::value))
+            throw std::invalid_argument("tree_euler_tour requires TreeSearch without Info::turns");
+        if (config.adaptive_width && (HasTurns<Info>::value ||
+                                     (!config.time_limit_sec && !config.max_expansions)))
+            throw std::invalid_argument("adaptive_width requires a budget and no Info::turns");
         if constexpr (Tree) work_.emplace(state);
     }
     template<class Policy>
     Result fixed(Policy policy) {
         validate(policy);
+        if (!std::is_same_v<Policy, FixedBeam> && (config_.width_at_depth || config_.adaptive_width))
+            throw std::invalid_argument("width_at_depth and adaptive_width require FixedBeam");
         if (consider(initial_info_, root_))
             return finish(config_.max_depth == 0 ? SearchStopReason::depth_limit : SearchStopReason::frontier_empty);
         using Selector = std::conditional_t<std::is_same_v<Policy, FixedBeam>,
@@ -1226,21 +1420,55 @@ public:
 private:
     template<class Selector, class Policy>
     Result fixed_layers(Policy policy) {
-        Selector current(policy, config_.deduplicate, candidate_pool_, index_pool_),
-                 next(policy, config_.deduplicate, candidate_pool_, index_pool_);
-        current.insert(root_node(), duplicate_stats_);
-        std::vector<typename Selector::Ptr> batch;
+        // drain() hands ownership to batch, so one selector suffices for all depths.
+        Selector next(policy, config_.deduplicate, candidate_pool_, index_pool_);
+        std::vector<Ptr> batch, children;
+        EulerTour<Action> tour;
+        const bool euler = Tree && config_.tree_euler_tour;
+        std::size_t width = std::is_same_v<Policy, FixedBeam> ? 1 : 0;
+        double last_sample = 0;
+        batch.push_back(root_node());
         for (int depth = 0; depth < expand_before_; ++depth) {
-            current.drain(batch, Tree && config_.tree_dfs_order);
-            for (auto& node : batch) {
+            begin_layer(depth, batch.size(), width);
+            const int remaining = config_.max_depth - depth - 1;
+            for (std::size_t i = 0; i < batch.size(); ++i) {
+                auto& node = batch[i];
                 if (!budget()) return finish(SearchStopReason::frontier_empty);
+                if constexpr (std::is_same_v<Policy, FixedBeam>) {
+                    if (!i && remaining && config_.width_at_depth)
+                        next.set_width(width_at(depth + 1, policy));
+                }
+                if constexpr (Tree) {
+                    if (euler) {
+                        if (!i) {
+                            Handle first = node->trace;
+                            move_to(first);
+                        } else {
+                            tour.traverse(arena_, *work_, i);
+                            cursor_ = node->trace;
+                        }
+                    }
+                }
                 expand(node, depth, depth, [&](int) -> Selector& { return next; });
-                node.reset();
+                if (!euler) node.reset();
                 if (stopped_) return finish(SearchStopReason::frontier_empty);
             }
-            if (depth == config_.max_depth - 1) return finish(SearchStopReason::depth_limit);
+            if (!remaining) return finish(SearchStopReason::depth_limit);
             if (next.empty()) return finish(SearchStopReason::frontier_empty);
-            std::swap(current, next);
+            if constexpr (std::is_same_v<Policy, FixedBeam>) {
+                width = next.width();
+                if (config_.adaptive_width) {
+                    width = adaptive_limit(width, remaining, batch.size(), last_sample);
+                    next.trim_for_drain(width);
+                }
+            }
+            if (euler) {
+                next.drain(children, true);
+                tour.advance(arena_, batch, children);
+                batch.swap(children);
+                children.clear();
+            } else next.drain(batch, Tree && config_.tree_dfs_order);
+            end_layer();
         }
         return finish(SearchStopReason::depth_limit);
     }
@@ -1249,6 +1477,8 @@ public:
     Result repeated(Chokudai<Expand, Limit> policy) {
         validate(policy.expand_per_depth);
         validate(policy.frontier_limit);
+        if (config_.tree_euler_tour || config_.width_at_depth || config_.adaptive_width)
+            throw std::invalid_argument("Euler tours and variable beam widths do not support Chokudai");
         if (consider(initial_info_, root_))
             return finish(config_.max_depth == 0 ? SearchStopReason::depth_limit : SearchStopReason::frontier_empty);
         using Queue = Frontier<Node, Limit, Keyed>;
@@ -1271,6 +1501,7 @@ public:
                 if (!budget()) return finish(SearchStopReason::frontier_empty);
                 queues[depth]->take(policy.expand_per_depth, batch);
                 const int turn = static_cast<int>(depth);
+                begin_layer(turn, batch.size());
                 if (!queues[depth]->empty()) earliest_left = std::min(earliest_left, turn);
                 for (auto& node : batch) {
                     if (turn >= expand_before_) break;
@@ -1281,6 +1512,7 @@ public:
                     node.reset();
                     if (stopped_) return finish(SearchStopReason::frontier_empty);
                 }
+                end_layer();
             }
             bool empty = true;
             for (std::size_t depth = 0; depth < queues.size() && depth < static_cast<std::size_t>(expand_before_); ++depth)

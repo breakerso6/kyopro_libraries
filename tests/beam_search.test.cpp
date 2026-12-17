@@ -464,9 +464,40 @@ void test_heap_hash_replacement() {
         p.edges[0].push_back({1 + int(rng()%leaves), int(rng()%2001)-1000, 0});
     for (int i = 1; i <= leaves; ++i) p.edges[i].push_back({goal,int(rng()%4001)-2000,0});
     SearchConfig config; config.max_depth = 3;
-    for (size_t width : {1,2,7,31,128,350}) {
+    for (size_t width : {1,2,3,4,5,6,7,31,128,350}) {
         auto policy = FixedBeam{width};
         check(p, config, policy, rule(policy), nullopt, false);
+    }
+}
+
+void test_mixed_replacement() {
+    Problem p;
+    constexpr int leaves = 300, goal = leaves + 1;
+    p.edges.resize(goal + 1);
+    p.finished.assign(goal + 1, false);
+    p.finished[goal] = true;
+    p.hashable.assign(goal + 1, true);
+    p.hash_values.resize(goal + 1);
+    for (int i = 1; i <= leaves; ++i) {
+        // All hashes hit one counter, including after growth and saturation.
+        p.hash_values[i] = (uint64_t(i) << 32) | uint64_t(i);
+        p.edges[0].push_back({i, i / 3, i % 5});
+        if (i == 256) p.edges[0].push_back({i, i / 3, i % 5});
+        p.edges[i].push_back({goal, -i, 0});
+    }
+    for (int i = leaves; i > 0; --i) {
+        // Improve both global winners and extras, with ties at the boundary.
+        p.edges[0].push_back({i, i / 4 - 100, i % 5});
+        p.edges[0].push_back({i, i / 4 - 100, i % 5});
+        p.edges[0].push_back({i, i / 4 - 100, (i + 1) % 5});
+    }
+    SearchConfig config;
+    config.max_depth = 2;
+    for (size_t width : {1, 7, 256}) {
+        auto limit = GlobalPlusKeyedBeam{width, 2};
+        check(p, config, limit, rule(limit), nullopt, true);
+        auto take = GlobalPlusKeyedBeam{3, 1};
+        check(p, config, Chokudai(take, limit), rule(take), rule(limit), true);
     }
 }
 
@@ -497,6 +528,11 @@ void test_buffered_fixed_selection() {
             expected.stats.duplicates = 0;
             config.count_duplicates = false;
             equal_result(search.run(FixedBeam{width}, config), expected);
+            if (dfs) {
+                config.tree_dfs_order = false;
+                config.tree_euler_tour = true;
+                equal_result(search.run(FixedBeam{width}, config), expected);
+            }
         }
     }
 }
@@ -563,9 +599,10 @@ struct AuditedTreeState {
     }
 };
 void test_minimal_tree_movement() {
-    auto run = [](auto policy, bool dfs) {
+    auto run = [](auto policy, bool dfs, bool euler = false) {
         MovementAudit audit;
         SearchConfig config; config.max_depth = 7; config.max_expansions = 80; config.tree_dfs_order = dfs;
+        config.tree_euler_tour = euler;
         TreeSearch<AuditedTreeState,Action,Info> search(AuditedTreeState{&audit},Info{0,0,0,false});
         auto result = search.run(policy,config);
         assert(audit.checked == int(result.stats.expanded) && audit.moves.empty());
@@ -575,6 +612,9 @@ void test_minimal_tree_movement() {
         run(KeyedBeam{3},dfs);
         run(GlobalPlusKeyedBeam{7,2},dfs);
     }
+    run(FixedBeam{12},false,true);
+    run(KeyedBeam{3},false,true);
+    run(GlobalPlusKeyedBeam{7,2},false,true);
     run(Chokudai(FixedBeam{2},FixedBeam{12}),false);
     run(Chokudai(KeyedBeam{1},GlobalPlusKeyedBeam{7,2}),false);
 }
@@ -724,6 +764,7 @@ int main() {
     test_rejected_state_cost();
     test_first_solution();
     test_heap_hash_replacement();
+    test_mixed_replacement();
     test_buffered_fixed_selection();
     test_dfs_order_and_clock_interval();
     test_minimal_tree_movement();

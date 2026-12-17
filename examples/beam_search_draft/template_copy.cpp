@@ -17,6 +17,9 @@ struct Info {
     optional<uint64_t> hash = nullopt;  // nulloptなら重複除去なし。
     bool finished = false;             // 固定手数問題では通常falseのまま。
 
+    // 実スコアで最終解を選ぶ場合は、根と子でこの値も更新する。
+    // Cost final_cost = 0;  // 最大化なら -score
+
     // keyを使う選抜を選ぶ場合だけ、以下を有効にする。
     // using Key = int;
     // Key key = 0;
@@ -68,6 +71,12 @@ int main() {
     // config.time_limit_sec = 1.9;
     // config.max_expansions = 20000;
 
+    // 必要な機能だけ有効にする。
+    // config.use_final_cost = true;     // Info::final_cost も定義する。
+    // config.collect_depth_stats = true;
+    // config.width_at_depth = [](int d) { return d < 20 ? 200 : 100; }; // FixedBeam
+    // config.adaptive_width = true;     // FixedBeam、上の予算指定が必要、turns なし
+
     auto policy = FixedBeam{100}; // TODO: 幅を調整する。
 
     // key別にする場合は根と子のInfoにkeyを設定する。
@@ -81,6 +90,8 @@ int main() {
     // 保持上限をなくす場合は、第2引数をUnbounded{}にする。
 
     auto result = search.run(policy, config);
+    // for (const auto& [d, s] : result.stats.by_depth)
+    //     cerr << d << " " << s.expanded << " " << s.generated << " " << s.elapsed_sec << '\n';
     if (result.best) {
         const auto& actions = result.best->actions;
         // TODO: actionsを問題の出力形式に変換する。

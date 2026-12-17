@@ -185,6 +185,26 @@ int main() {
     };
     sparse(FixedBeam{1});
     sparse(Chokudai{FixedBeam{1},Unbounded{}});
+    config.collect_depth_stats = true;
+    int width_calls = 0;
+    config.width_at_depth = [&](int depth) {
+        assert(depth == INT_MAX - 1);
+        ++width_calls;
+        return 3;
+    };
+    CopySearch<Jump,Step,Info> jumps({0,INT_MAX-1}, {0,0,0,false});
+    auto stats = jumps.run(FixedBeam{1}, config).stats;
+    assert(width_calls == 1 && stats.by_depth.size() == 2);
+    assert(stats.by_depth.at(INT_MAX-1).width == 3 && stats.by_depth.at(0).expanded == 1);
+    config.width_at_depth = {};
+    stats = jumps.run(Chokudai{FixedBeam{1},Unbounded{}}, config).stats;
+    assert(stats.by_depth.size() == 2 && stats.by_depth.at(INT_MAX-1).generated == 1);
+    config.use_final_cost = true;
+    bool rejected = false;
+    try { jumps.run(FixedBeam{1}, config); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected);
+    config.use_final_cost = false;
     for (int invalid : {0, -1}) {
         bool threw = false;
         try { CopySearch<Jump,Step,Info>({0,invalid}, {0,0,0,false}).run(FixedBeam{1}, config); }

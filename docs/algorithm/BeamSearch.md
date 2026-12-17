@@ -45,7 +45,7 @@ struct Info {
 - `hash` が `nullopt` の候補は重複除去しません。値を指定した場合は、同じ深さ・key・ハッシュの候補を同一状態とみなします。keyは候補を分類する値、hashはその分類内で状態を同一視する値です。
 - `finished` は問題の実行可能解に到達したかを表します。`true` の候補は結果に記録し、それ以上展開しません。
 - 既定の探索では `finished == false` でも `max_depth` に到達した候補は最終解として扱います。固定ターン問題では、途中で `finished` を立てる必要はありません。
-- `cost` は候補選抜と最終解比較の両方に使います。最終解を比較するときに実スコアを使いたい場合は、最終候補の `cost` をその値で生成してください。
+- `cost` は候補選抜と最終解比較の両方に使います。実スコアを分けたいときは [追加機能](#追加機能) の `use_final_cost` を使えます。
 - コスト・key・ハッシュは、当該候補が表す状態の値です。初期状態の深さは0で、既定では1回の遷移で深さが1増えます。子のkeyは親と異なって構いません。
 
 ### 制約
@@ -291,6 +291,11 @@ struct SearchConfig {
     uint32_t time_check_interval = 1;
     bool tree_dfs_order = false;
     bool count_duplicates = true;
+    bool use_final_cost = false;
+    bool collect_depth_stats = false;
+    function<size_t(int)> width_at_depth = {};
+    bool adaptive_width = false;
+    bool tree_euler_tour = false;
 };
 ```
 
@@ -310,6 +315,63 @@ struct SearchConfig {
 - `max_depth >= 0`
 - 時間上限は有限の非負値。
 
+### 追加機能
+
+既存の `search.run(policy, config)` はそのまま使えます。必要な行だけ追加してください。設定を組み合わせた例を示します。
+
+```cpp
+SearchConfig config;
+config.max_depth = 100;
+config.time_limit_sec = 1.9;
+config.width_at_depth = [](int d) { return d < 20 ? 800 : 400; };
+config.adaptive_width = true;
+config.tree_euler_tour = true;
+config.collect_depth_stats = true;
+config.use_final_cost = true;  // 下記の Info::final_cost を追加した場合
+auto result = tree.run(FixedBeam{400}, config);
+```
+
+| 設定 | 対応する探索 |
+| --- | --- |
+| `use_final_cost`、`collect_depth_stats` | すべて |
+| `width_at_depth` | `CopySearch` / `TreeSearch` の `FixedBeam`。可変ターンにも対応 |
+| `adaptive_width` | `Info::turns` のない `FixedBeam`。時間または展開数の上限が必要 |
+| `tree_euler_tour` | `Info::turns` のない `TreeSearch`。通常・key別・全体＋key別の世代ごとの選抜に対応 |
+
+対応しない組み合わせでは `std::invalid_argument` を送出します。`Chokudai` には上の表の最初の2機能が使えます。
+
+#### 評価値と最終コストを分ける
+
+`Info` の末尾に `cost` と同じ型の `final_cost` を足し、根と各候補で設定します。得点最大化なら例えば次のようにします。
+
+```cpp
+next.cost = -(score + bonus);  // 途中の選抜・重複除去・partial
+next.final_cost = -score;      // 完了解と深さ上限での比較・best
+```
+
+`use_final_cost = true` のとき、`result.best->cost` は `final_cost` の値です。小さい方が優先され、同点では先着順です。`stop_on_first_solution` の最短ターン優先は変わりません。`final_cost` は `Cost` に暗黙変換できる有限値を指定してください。無効なら同名メンバがあっても読みません。
+
+#### 深さ別の幅と自動調整
+
+`width_at_depth(d)` は**次に保持する候補の到達深さ**を受け取り、その層で `FixedBeam` の幅を置き換えます。根の幅は1です。最終解は選抜を通りません。上の例では深さ1〜19で800、20〜99で400です。正の幅を返してください。0は例外になります。可変ターンでは到達した層のキューを作るときに一度だけ呼びます。
+
+`adaptive_width = true` を指定すると、その幅を上限に、各世代を展開後に残りの予算を残りの展開層数で割ります。展開数なら整数の商、時間なら直近の1ノード当たりの所要時間の移動平均（新しい計測値の重みは半分）で残り時間の95%を配分します。両方あるときは小さい方を使い、最低幅は1です。世代内では上限幅まで候補を保持し、世代末にコスト順で絞ってから展開順を決めます。重複件数は絞る前の保持候補に対する集計です。処理時間の急増や予算不足があるため最終層への到達は保証しません。再現性を重視する場合は `max_expansions` だけを指定できます。
+
+#### オイラーツアー
+
+`tree_euler_tour = true` だけで `tree_dfs_order = true` と同じ展開順になります。最初の候補までは共通祖先を経由し、以降は生き残った枝を結ぶ経路を配列から順に読み、`undo` と `apply` を行います。共通の接頭辞は記録しません。深く分岐した複数の経路が長く残るときに試してください。枝が短いと配列を作る負担が上回ることがあります。経路上の辺数に比例する作業領域を使い、次のツアー構築まで前世代の候補も保持します。
+
+#### 深さ別の統計
+
+```cpp
+for (const auto& [d, s] : result.stats.by_depth) {
+    cerr << d << " " << s.width << " " << s.selected << " " << s.expanded
+         << " " << s.generated << " " << s.duplicates << " " << s.elapsed_sec << '\n';
+}
+```
+
+`collect_depth_stats = true` で有効になります。キーは展開元の深さで、飛び越したターンには領域を確保しません。`selected` は展開対象に取り出した件数で、途中終了時には `expanded` より多いことがあります。`width` は自動調整後の幅で、通常の `FixedBeam` 以外では0です。`generated` と `duplicates` はその深さの親が生成した候補に対する件数です。`elapsed_sec` はバッチを取り出した後の処理時間で、1行動1ターンの世代別探索では次世代の選抜も含みます。`Chokudai` は同じ深さの複数回の処理を合算します。無効ならマップは空です。
+
 ### 固定幅の高速設定
 
 1 行動 1 ターンの `TreeSearch + FixedBeam` では、幅 128 以上で重複件数の集計が不要なときに候補をまとめて選抜します。`deduplicate` を有効にしたまま `count_duplicates = false` にすると、重複を除去しながらこの経路を使えます。`deduplicate = false` の場合、重複件数は常に 0 なので集計の指定にかかわらず同じ経路を使います。途中で保持する候補数は最大で幅の 2 倍です。次世代に残す上位候補と同点時の優先順は、オンライン選抜と同じ規則で決まります。
@@ -321,6 +383,12 @@ config.time_check_interval = 64;  // 時間制限を指定したときの時計�
 ```
 
 選抜は途中で中断されないため、時間制限を使う場合は、一括選抜の所要時間も終了時刻の前後に影響します。
+
+### 速度を比較するには
+
+まず同じ入力・乱数 seed で `time_limit_sec` を外し、`max_depth` と必要に応じて `max_expansions` を固定します。操作列・コスト・展開数・生成数が一致することを確認し、複数回の `stats.elapsed_sec` の中央値を比べると、同じ探索量での処理時間を比較できます。重複件数の集計を有効にしているときは `stats.duplicates` も比較できます。
+
+`tree_dfs_order` やビーム幅を変えると探索内容も変わります。この場合は、本番と同じ時間制限で複数の入力を使い、スコアと展開数の両方を比べてください。
 
 ### run
 
@@ -362,7 +430,8 @@ config.time_check_interval = 64;  // 時間制限を指定したときの時計�
 - key数 $G$ に対し `GlobalPlusKeyedBeam{w, k}` は最大 $w+kG$ 個を残します。key数が大きい問題ではkey枠の分だけ展開数・保持メモリ・履歴も増えます。
 - chokudaiの上限なし設定では、未展開候補とその履歴が増え続ける場合があります。枝間移動のコストも含め、固定幅と同じ性能は保証しません。
 - 生存候補・木上移動中の状態・結果候補が必要とする祖先は参照数で保持します。不要な履歴は反復的に解放し、領域を再利用します。保持メモリには過去の同時生存履歴数の最大値に相当する領域と、ハッシュ表の確保済み領域も含まれます。
-- 固定幅では処理済み世代の索引を一括で破棄します。固定幅・chokudaiとも展開対象の作業配列を再利用します。通常の固定幅の候補は単独所有とし、その確保領域を探索中に再利用します。
+- 1 行動 1 ターンの固定幅探索では、選抜済みの候補を展開用配列に移し、同じ選抜用の領域を次の世代で再利用します。`FixedBeam` の逐次選抜と `KeyedBeam` の各 key では、幅が埋まった時点で 4 分ヒープを構築します。
+- `GlobalPlusKeyedBeam` では、コスト順の集合の先頭から全体枠の末尾までが全体上位です。この境界を記録し、残りの候補だけを key 別の集合にも登録します。重複判定用のカウンタが 0 のときはハッシュ表の検索を省き、0 以外なら key とハッシュを照合します。
 
 ## 返り値
 
@@ -383,7 +452,7 @@ struct SearchResult {
 };
 ```
 
-`Cost` は `Info::cost` の型から推論します。`SearchStats` のメンバは `uint64_t expanded`、`generated`、`duplicates` と `double elapsed_sec` です。終了理由は `enum class SearchStopReason` で表します。
+`Cost` は `Info::cost` の型から推論します。`SearchStats` のメンバは `uint64_t expanded`、`generated`、`duplicates`、`double elapsed_sec` と `map<int, SearchDepthStats> by_depth` です。終了理由は `enum class SearchStopReason` で表します。
 
 - `best`: 既定は発見済み最終解のうち最小コストの操作列。最短ターン設定では発見済み完了解のうち最短ターンの操作列。未発見なら `nullopt`。
 - `partial`: 最終解として扱わなかった候補のうち到達深さ最大、その中で最小コストの操作列。該当する候補が一つもなければ `nullopt`。根や、枝刈り前に受け付けた候補も対象です。
@@ -460,10 +529,10 @@ auto repeated = tree.run(keyed, config);
 
 ## 注意
 
-- 木上版は固定幅・chokudaiとも、親への参照を持つ履歴と共通祖先への移動を使います。固定幅専用のオイラーツアー実装ではありません。
+- 木上版は既定で親への参照を持つ履歴と共通祖先への移動を使います。世代ごとの探索ではオイラーツアーも選べます。
 - コピー版は候補にState本体を保存しますが、祖先の履歴には操作だけを保存します。木上版は1回の `run` につき作業用Stateを1個コピーし、候補ごとにはコピーしません。
 - 未指定の時間上限では、候補ごとの時計読み取りを省きます。通常版とkey別版の速度差について、一般的な性能倍率の保証はありません。
-- 候補選抜を利用者が直接操作する低水準API、深さ別ビーム幅、時間変化する評価係数は追加候補です。本文の初版APIには含めません。
+- 候補選抜を利用者が直接操作する低水準API、時間変化する評価係数は追加候補です。本文の初版APIには含めません。
 
 ## 参考
 
