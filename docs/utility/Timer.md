@@ -29,6 +29,12 @@ Timer timer(time_limit_seconds);
 
 - $O(1)$
 
+## AHC Plaza の時間スケーリング
+
+[AHC Plaza の時間スケーリング](https://github.com/taigatappuri/AHC-Plaza/blob/v0.5.0/docs/distributed-processing.md)を有効にすると、`Timer` は構築時に環境変数 `AHC_PLAZA_TIME_SCALE` を読み取ります。未設定または正の有限数として解釈できない場合は倍率を `1.0` とします。
+
+コンストラクタ、`set_time_limit(seconds)`、`expired(seconds)`、`remaining(seconds)` には補正前の秒数を渡してください。例えば倍率が `2.0` なら、`Timer timer(1.9);` の `timer.time_limit()` は `3.8` 秒です。経過時間と残り時間、`ScopedTimer` の出力は実時間で表します。
+
 ## reset
 
 ```cpp
@@ -48,7 +54,7 @@ void timer.set_time_limit(double seconds);
 double timer.time_limit() const;
 ```
 
-制限時間を秒単位で設定・取得します。
+補正前の制限時間を秒単位で設定し、補正後の制限時間を秒単位で取得します。
 
 ### 計算量
 
@@ -84,9 +90,9 @@ double timer.remaining() const;
 double timer.remaining(double seconds) const;
 ```
 
-`expired()` は初期化時または `set_time_limit` で設定した制限時間を過ぎたかを返します。`expired(seconds)` は経過時間が `seconds` 秒以上なら `true` を返します。
+`expired()` は初期化時または `set_time_limit` で設定した制限時間を過ぎたかを返します。`expired(seconds)` は経過時間が補正後の制限時間以上なら `true` を返します。
 
-`remaining()` は設定済み制限時間までの残り秒数、`remaining(seconds)` は `seconds` 秒までの残り秒数を返します。残り秒数は負にはなりません。
+`remaining()` は設定済み制限時間までの残り秒数、`remaining(seconds)` は `seconds` に倍率を掛けた制限時間までの残り秒数を返します。残り秒数は負にはなりません。
 
 ### 制約
 

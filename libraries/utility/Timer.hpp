@@ -9,11 +9,11 @@ public:
     using clock = std::chrono::steady_clock;
 
     Timer() { reset(); }
-    explicit Timer(double time_limit_seconds) : time_limit_seconds_(time_limit_seconds) { reset(); }
+    explicit Timer(double time_limit_seconds) : base_limit_seconds_(time_limit_seconds) { reset(); }
 
     void reset() { start_ = clock::now(); }
-    void set_time_limit(double seconds) { time_limit_seconds_ = seconds; }
-    double time_limit() const { return time_limit_seconds_; }
+    void set_time_limit(double seconds) { base_limit_seconds_ = seconds; }
+    double time_limit() const { return base_limit_seconds_ * scale_; }
 
     long long elapsed_ns() const {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - start_).count();
@@ -29,19 +29,28 @@ public:
     }
     double elapsed_sec() const { return elapsed(); }
 
-    bool expired() const { return expired(time_limit_seconds_); }
-    bool expired(double seconds) const { return elapsed() >= seconds; }
-    double remaining() const { return remaining(time_limit_seconds_); }
-    double remaining(double seconds) const { return std::max(0.0, seconds - elapsed()); }
+    bool expired() const { return expired(base_limit_seconds_); }
+    bool expired(double seconds) const { return elapsed() >= seconds * scale_; }
+    double remaining() const { return remaining(base_limit_seconds_); }
+    double remaining(double seconds) const { return std::max(0.0, seconds * scale_ - elapsed()); }
     double progress() const {
-        if (time_limit_seconds_ <= 0.0) return 0.0;
-        return elapsed() / time_limit_seconds_;
+        if (time_limit() <= 0.0) return 0.0;
+        return elapsed() / time_limit();
     }
     double progress_clamped() const { return std::min(1.0, progress()); }
 
 private:
+    static double read_time_scale() {
+        const char* value = std::getenv("AHC_PLAZA_TIME_SCALE");
+        if (!value) return 1.0;
+        char* end;
+        const double scale = std::strtod(value, &end);
+        return *end == '\0' && scale > 0.0 && std::isfinite(scale) ? scale : 1.0;
+    }
+
     clock::time_point start_;
-    double time_limit_seconds_ = 0.0;
+    double scale_ = read_time_scale();
+    double base_limit_seconds_ = 0.0;
 };
 
 class ScopedTimer {

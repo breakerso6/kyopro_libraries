@@ -182,6 +182,11 @@ static void test_offline_and_lines() {
 }
 
 static void test_timer() {
+    constexpr auto key = "AHC_PLAZA_TIME_SCALE";
+    const char* old = getenv(key);
+    const string saved = old ? old : "";
+    const bool was_set = old != nullptr;
+    unsetenv(key);
     Timer timer;
     assert(timer.elapsed_ns() >= 0);
     assert(timer.elapsed_us() >= 0);
@@ -209,6 +214,23 @@ static void test_timer() {
     assert(timer.elapsed() >= before);
     timer.reset();
     assert(timer.elapsed() >= 0.0);
+
+    setenv(key, "2.000000", 1);
+    Timer scaled(1.9);
+    assert(scaled.time_limit() == 3.8);
+    scaled.set_time_limit(100.0);
+    scaled.reset();
+    assert(scaled.time_limit() == 200.0);
+    assert(scaled.remaining() > 100.0);
+    assert(scaled.remaining(100.0) > 100.0);
+    setenv(key, "0.5", 1);
+    assert(Timer(100.0).time_limit() == 50.0);
+    for (auto value : {"", "0", "-1", "2x", "nan", "inf"}) {
+        setenv(key, value, 1);
+        assert(Timer(100.0).time_limit() == 100.0);
+    }
+    if (was_set) setenv(key, saved.c_str(), 1);
+    else unsetenv(key);
 }
 
 int main() {
